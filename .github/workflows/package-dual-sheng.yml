@@ -22,7 +22,7 @@ on:
       menu_timeout:
         description: "UEFI boot-menu timeout in seconds"
         type: string
-        default: "8"
+        default: "30"
       unique_chip_id:
         description: "Optional private 8-hex platform seed; empty uses UNIXNU_UNIQUE_CHIP_ID"
         type: string
@@ -73,7 +73,8 @@ jobs:
             echo "::error::menu_timeout must be a positive whole number of seconds."
             exit 1
           fi
-          SEED="${SEED,,}"
+          # macOS ships bash 3.2, which has no ${var,,} lowercase expansion.
+          SEED=$(printf '%s' "$SEED" | LC_ALL=C tr '[:upper:]' '[:lower:]')
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
           echo "Using private platform seed $SEED and a fresh ${DATA_GIB} GiB Data container."
 
