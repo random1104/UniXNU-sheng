@@ -42,6 +42,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       UNIXNU_IPSW_JOBS: 16
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - name: Validate inputs and required secrets
         id: seed
@@ -109,9 +110,10 @@ jobs:
           path: uefi-sheng
           submodules: false
 
-      - name: Patch ShengUfs to prefer unixnu and extend menu timeout
+      - name: Patch ShengUfs, menu timeout, and requested Data size
         env:
           MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
           python3 - <<'PY'
           import os
@@ -176,9 +178,23 @@ jobs:
           marker = '["os_overrides"."macos-27.3-26C5035r"."payload"]\n"timeout" = 1'
           replacement = f'["os_overrides"."macos-27.3-26C5035r"."payload"]\n"timeout" = {timeout}'
           assert board.count(marker) == 1, "macOS payload timeout stanza not found exactly once"
-          b.write_text(board.replace(marker, replacement, 1))
+          board = board.replace(marker, replacement, 1)
+          # prepare-macos-install.py reads this board value directly (unlike the
+          # release step, which also honors UNIXNU_DATA_GIB). Keep both paths on
+          # the same requested size so the seed and generated root policies match.
+          old_gib = '"data_gib" = 210'
+          new_gib = f'"data_gib" = {int(os.environ["DATA_GIB"])}'
+          assert board.count(old_gib) == 1, "macOS runtime data_gib=210 not found exactly once"
+          board = board.replace(old_gib, new_gib, 1)
+          b.write_text(board)
           print(f"PASS: macOS UEFI menu timeout set to {timeout}s")
+          print(f"PASS: macOS runtime data_gib set to {new_gib}")
           PY
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
 
       - name: Select Xcode
         run: |
@@ -244,7 +260,32 @@ jobs:
           done
           [ "$ok" = 1 ]
 
-      - name: Build dual-boot images and fresh Data seed
+      - name: Prepare installation seed and signed root policies
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: sheng_macos_defconfig
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; prepare-macos-install will use the project default password 'password'. Auto-login remains enabled."
+          fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          # Official macos-lab.yml preparation path: creates the fresh Data seed,
+          # downloads the IPSW windows, and signs the per-window root policies /
+          # hashes.bin objects which the later userdata build embeds.
+          python3 ../device/scripts/prepare-macos-install.py
+          test -f out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+          for name in OS SystemOS App; do
+            test -f "out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/verified-root-${name}/hashes.bin"
+          done
+          echo "PASS: seed and verified-root hash tables are present"
+
+      - name: Build dual-boot images using the prepared Data seed
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed.outputs.seed }}
@@ -262,8 +303,7 @@ jobs:
             --ram 12gb \
             --gpu-backend native \
             --unixnu ../UniXNU \
-            --uefi ../uefi-sheng \
-            --init-data
+            --uefi ../uefi-sheng
 
       - name: Back up new Data seed
         uses: actions/upload-artifact@v4
