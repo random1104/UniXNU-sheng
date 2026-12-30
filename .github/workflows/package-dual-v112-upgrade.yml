@@ -1,0 +1,417 @@
+name: sheng v1.1.2 dual upgrade candidate
+
+# CANDIDATE ONLY. Builds UniXNU-sheng v1.1.2 with the original v1.0.2 Data
+# seed restored, preserving the existing unixnu layout and private identity.
+# It does NOT add passcode-reset. Artifacts must be audited and first started
+# with `fastboot boot`; never flash them to boot_a or substitute them for the
+# original seed without an explicit, verified rollback/upgrade plan.
+
+# Derived from the pinned upstream package workflow plus the dual-boot changes
+# shown in UniXNU-sheng PR #284. This file is a local draft until committed to
+# the fork and executed once on a macOS GitHub runner.
+#
+# Required repository secret:
+#   UNIXNU_UNIQUE_CHIP_ID     private 8-hex-digit platform seed
+# Optional repository secret:
+#   UNIXNU_LAB_PASSWORD       macOS account password; when omitted the image
+#                             uses the project's documented default "password".
+#                             The project always auto-logs in to the desktop;
+#                             its account builder rejects an empty password.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_size_gib:
+        description: "macOS Data size in GiB (98 fits the planned 120 GiB unixnu partition)"
+        type: string
+        default: "98"
+      menu_timeout:
+        description: "UEFI boot-menu timeout in seconds"
+        type: string
+        default: "30"
+      unique_chip_id:
+        description: "Optional private 8-hex platform seed; empty uses UNIXNU_UNIQUE_CHIP_ID"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: package-dual-sheng-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 16
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate inputs and required secrets
+        id: seed
+        env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+          MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+        run: |
+          set -euo pipefail
+          if [ -z "$LAB_PASSWORD" ]; then
+            echo "::notice::UNIXNU_LAB_PASSWORD is unset: using the project default account password. Desktop auto-login is enabled, so no password prompt is expected at boot."
+          fi
+          SEED="${INPUT_SEED:-${SECRET_SEED:-}}"
+          if [ -z "$SEED" ]; then
+            echo "::error::Missing private platform seed. Set repository secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits) or pass unique_chip_id."
+            exit 1
+          fi
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "::error::unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be exactly 8 hex digits."
+            exit 1
+          fi
+          if ! [[ "$DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::data_size_gib must be a positive whole number of GiB."
+            exit 1
+          fi
+          if ! [[ "$MENU_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::menu_timeout must be a positive whole number of seconds."
+            exit 1
+          fi
+          # macOS ships bash 3.2, which has no ${var,,} lowercase expansion.
+          SEED=$(printf '%s' "$SEED" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+          echo "Using private platform seed $SEED and a fresh ${DATA_GIB} GiB Data container."
+
+      # Pin the already-successful build source: fork v1.0.2 + CI-only commit.
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          ref: d08f67e108e3a123ad42b42c308fbc417da20951
+          path: device
+          submodules: recursive
+
+      - name: Check out pinned UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out pinned NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
+          path: NativeMetal
+
+      - name: Check out pinned uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: Restore ORIGINAL Data seed for in-place macOS upgrade
+        uses: actions/download-artifact@v4
+        with:
+          name: installation-seed-dual-macos-16k
+          run-id: 52307812089
+          repository: random1104/UniXNU-sheng
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime
+
+      - name: Verify original seed and upgrade pins
+        run: |
+          set -euo pipefail
+          R=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime
+          test -f "$R/data.dbr"
+          test -f "$R/inputs.json"
+          H=$(shasum -a 256 "$R/data.dbr" | awk '{print $1}')
+          echo "restored original seed sha256=$H"
+          test "$H" = "203b94377b3cb4e82aa18d450bd3d7bfde0a882b5aae3dfe1d007dc62a5a41f3"
+          python3 - "$R/inputs.json" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]))
+          assert d['data_volume_uuid']=='5E157B6A-0DEC-455D-B33D-9208AB2DF12A', d['data_volume_uuid']
+          assert d['inputs']['data_ramdisk']['sha256']=='203b94377b3cb4e82aa18d450bd3d7bfde0a882b5aae3dfe1d007dc62a5a41f3'
+          print('PASS: original Data UUID and seed hash preserved for upgrade')
+          PY
+          test "$(git -C device rev-parse HEAD)" = "d08f67e108e3a123ad42b42c308fbc417da20951"
+          test "$(git -C UniXNU rev-parse HEAD)" = "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+          test "$(git -C NativeMetal rev-parse HEAD)" = "2ff51c48d99817a3ae586108388e8a3af4cd219b"
+          test "$(git -C uefi-sheng rev-parse HEAD)" = "f8cd5789f33614fabee0901fbb512b050efbaa58"
+          grep -q '114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197' device/configs/companion-pins.toml
+          echo "PASS: v1.1.2 device tag plus pinned companions checked out"
+
+      - name: Patch ShengUfs, menu timeout, and requested Data size
+        env:
+          MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          # Dual-boot change from UniXNU-sheng PR #284 (open/unmerged upstream).
+          # The pinned ShengUfs otherwise only accepts a partition literally named "userdata".
+          p = Path("device/drivers/ShengUfs/RootLayout.h")
+          src = p.read_text()
+          if 'static const char wantedDual[] = "unixnu";' not in src:
+              old_head = '  static const char wanted[] = "userdata";\n  bool found = false;'
+              new_head = (
+                  '  static const char wantedDual[] = "unixnu";\n'
+                  '  static const char wanted[] = "userdata";\n'
+                  '  bool foundDual = false, found = false;\n'
+                  '  uint64_t dualFirst = 0, dualLast = 0;'
+              )
+              old_match = '    bool match = true;'
+              new_match = (
+                  '    bool matchDual = true;\n'
+                  '    for (unsigned c = 0; c < sizeof (wantedDual); c++) {\n'
+                  '      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedDual[c]) || entry[57 + 2 * c] != 0) {\n'
+                  '        matchDual = false;\n'
+                  '        break;\n'
+                  '      }\n'
+                  '    }\n'
+                  '    if (matchDual) {\n'
+                  '      if (foundDual) {\n'
+                  '        *why = "duplicate unixnu partition";\n'
+                  '        return false;\n'
+                  '      }\n'
+                  '      dualFirst = le64 (entry + 32);\n'
+                  '      dualLast = le64 (entry + 40);\n'
+                  '      foundDual = true;\n'
+                  '    }\n'
+                  '    bool match = true;'
+              )
+              old_tail = '  if (!found || layout->userdataLast < layout->userdataFirst) {'
+              new_tail = (
+                  '  if (foundDual) {\n'
+                  '    layout->userdataFirst = dualFirst;\n'
+                  '    layout->userdataLast = dualLast;\n'
+                  '    found = true;\n'
+                  '  }\n'
+                  '  if (!found || layout->userdataLast < layout->userdataFirst) {'
+              )
+              for old, new in ((old_head, new_head), (old_match, new_match), (old_tail, new_tail)):
+                  assert src.count(old) == 1, f"unexpected RootLayout.h match count for: {old!r}"
+                  src = src.replace(old, new, 1)
+              p.write_text(src)
+
+          patched = p.read_text()
+          assert 'static const char wantedDual[] = "unixnu";' in patched
+          assert 'if (foundDual) {' in patched
+          assert 'layout->userdataFirst = dualFirst;' in patched
+          assert 'layout->userdataLast = dualLast;' in patched
+          print("PASS: ShengUfs RootLayout.h prefers unixnu, falls back to userdata")
+
+          timeout = int(os.environ["MENU_TIMEOUT"])
+          b = Path("device/board.toml")
+          board = b.read_text()
+          marker = '["os_overrides"."macos-27.3-26C5035r"."payload"]\n"timeout" = 1'
+          replacement = f'["os_overrides"."macos-27.3-26C5035r"."payload"]\n"timeout" = {timeout}'
+          assert board.count(marker) == 1, "macOS payload timeout stanza not found exactly once"
+          board = board.replace(marker, replacement, 1)
+          # prepare-macos-install.py reads this board value directly (unlike the
+          # release step, which also honors UNIXNU_DATA_GIB). Keep both paths on
+          # the same requested size so the seed and generated root policies match.
+          old_gib = '"data_gib" = 210'
+          new_gib = f'"data_gib" = {int(os.environ["DATA_GIB"])}'
+          assert board.count(old_gib) == 1, "macOS runtime data_gib=210 not found exactly once"
+          board = board.replace(old_gib, new_gib, 1)
+          b.write_text(board)
+          print(f"PASS: macOS UEFI menu timeout set to {timeout}s")
+          print(f"PASS: macOS runtime data_gib set to {new_gib}")
+          PY
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Prepare installation seed and signed root policies
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: sheng_macos_defconfig
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; prepare-macos-install will use the project default password 'password'. Auto-login remains enabled."
+          fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          # Official macos-lab.yml preparation path: creates the fresh Data seed,
+          # downloads the IPSW windows, and signs the per-window root policies /
+          # hashes.bin objects which the later userdata build embeds.
+          python3 ../device/scripts/prepare-macos-install.py
+          test -f out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+          for name in OS SystemOS App; do
+            test -f "out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/verified-root-${name}/hashes.bin"
+          done
+          echo "PASS: seed and verified-root hash tables are present"
+
+      - name: Build dual-boot images using the prepared Data seed
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using the project default password 'password' for user 'unixnu'. Auto-login remains enabled."
+          fi
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng
+
+      - name: Back up new Data seed
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-v112-upgrade-backup
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+
+      - name: Upload dual-boot images package
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-v112-dual-macos-16k-12gb
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot*.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json
+
+      - name: Build macOS root storage
+        working-directory: UniXNU
+        env:
+          WORK_DIR: ${{ github.workspace }}/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', 'macos-27', *objects], check=True)
+          PY
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o "$WORK_DIR/userdata/userdata-root.img.zst"
+          ls -lh "$WORK_DIR/userdata/"
+
+      - name: Upload macOS root storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-v112-dual-macos-16k
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img.zst
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.json
+
+      - name: Write run summary
+        run: |
+          {
+            echo "## sheng v1.1.2 dual upgrade candidate"
+            echo
+            echo "- Profile: macOS 27.3 (26C5035r), UniXNU-sheng v1.1.2 d08f67e, 16K/4K, NativeMetal 2ff51c48, 12GB RAM"
+            echo "- Device source: v1.1.2 plus local unixnu RootLayout preference patch; original seed restored"
+            echo "- Existing Data preserved: UUID 5E157B6A-0DEC-455D-B33D-9208AB2DF12A; NO passcode-reset; NO Initialize"
+            echo "- Seed SHA-256:"
+            echo '```'
+            shasum -a 256 UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            echo '```'
+            echo "- Boot SHA-256:"
+            echo '```'
+            shasum -a 256 UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot-12gb.img
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
